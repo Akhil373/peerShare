@@ -107,8 +107,15 @@ export function attachDcHandler(channel) {
         fileWritable = null;
         writeQueue = Promise.resolve();
 
+        if (save_dir) {
+            fileWritable = await openWritable(metadata.fileName);
+            logMessage(`Streaming to disk: ${metadata.fileName}`, 'info');
+            pendingBuffer = null;
+            return;
+        }
+
         if (
-            !('showSaveFilePicker' in window) ||
+            !('showDirectoryPicker' in window) ||
             metadata.fileSize < 1000_000_00
         ) {
             logMessage(
@@ -116,13 +123,6 @@ export function attachDcHandler(channel) {
                 'warning',
             );
             pendingBuffer = new Uint8Array(metadata.fileSize);
-            return;
-        }
-
-        if (save_dir) {
-            fileWritable = await openWritable(metadata.fileName);
-            logMessage(`Streaming to disk: ${metadata.fileName}`, 'info');
-            pendingBuffer = null;
             return;
         }
 
