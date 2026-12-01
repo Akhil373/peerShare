@@ -1,6 +1,6 @@
 import * as dom from './dom.js';
 import { getUserDetails, requestLock, openDb } from './utils.js';
-import { updatePeersList, updateWsStatus } from './ui.js';
+import { logMessage, updatePeersList, updateWsStatus } from './ui.js';
 import {
     connectWebsocket,
     sendWsMessage,
@@ -19,6 +19,7 @@ let dc;
 let hasSharedFile = false;
 let myId = null;
 let targetId = null;
+let isSharing = false;
 let peerList = [];
 let fileMetadata = null;
 let ws = null;
@@ -36,6 +37,13 @@ document.body.appendChild(roomCodesList);
 dom.roomInput.setAttribute('list', roomCodesList.id);
 
 const ALPHABET = 'abcdefghijklmnopqrstuvwxyz';
+
+async function sweepOPFS() {
+    const root = await navigator.storage.getDirectory();
+    for await (const name of root.keys()) {
+        await root.removeEntry(name, { recursive: true }).catch(() => {});
+    }
+}
 
 function generateCode(len = 6) {
     const bytes = new Uint8Array(len);
@@ -233,31 +241,42 @@ const shareFiles = async () => {
 };
 
 async function handleSelectPeer(peer) {
-    targetId = peer.id;
-    dom.selectedPeerEl.textContent = `${peer.name} (${peer.id})`;
-
-    const peerItems = dom.peersListEl.querySelectorAll('.peer-item');
-    peerItems.forEach((item) => {
-        item.classList.remove('selected');
-        const btn = item.querySelector('.select-btn');
-        if (btn) btn.textContent = 'Select';
-    });
-
-    for (let item of peerItems) {
-        const idDiv = item.querySelector('.peer-id');
-        if (idDiv && idDiv.textContent.includes(peer.id)) {
-            item.classList.add('selected');
-            const btn = item.querySelector('.select-btn');
-            if (btn) {
-                btn.textContent = 'Selected';
-                btn.classList.add('selected');
-            }
-            break;
-        }
+    if (isSharing) {
+        logMessage('already sharing a file');
+        return;
     }
-    await connectFunc();
-    await waitForDc(dc);
-    shareFiles();
+    isSharing = true;
+    try {
+        targetId = peer.id;
+        dom.selectedPeerEl.textContent = `${peer.name} (${peer.id})`;
+
+        const peerItems = dom.peersListEl.querySelectorAll('.peer-item');
+        peerItems.forEach((item) => {
+            item.classList.remove('selected');
+            const btn = item.querySelector('.select-btn');
+            if (btn) btn.textContent = 'Select';
+        });
+
+        for (let item of peerItems) {
+            const idDiv = item.querySelector('.peer-id');
+            if (idDiv && idDiv.textContent.includes(peer.id)) {
+                item.classList.add('selected');
+                const btn = item.querySelector('.select-btn');
+                if (btn) {
+                    btn.textContent = 'Selected';
+                    btn.classList.add('selected');
+                }
+                break;
+            }
+        }
+        await connectFunc();
+        await waitForDc(dc);
+        await shareFiles();
+    } catch (err) {
+        console.error('error sharing file with peer', err);
+    } finally {
+        isSharing = false;
+    }
 }
 
 async function checkSharedFile() {
@@ -405,7 +424,7 @@ dom.messageInput.addEventListener('keypress', (e) => {
 
 dom.fileInput.addEventListener('change', (e) => {
     const files = e.target.files;
-    fileMetadata = files;
+    fileMetadata = { ...files, filesCount: files.length };
     const fileNames = Array.from(files)
         .map((f, i) => `${i + 1}. ${f.name}`)
         .join('<br>');
@@ -466,6 +485,7 @@ document.addEventListener('visibilitychange', () => {
 });
 
 // --- initial setup logic-
+await sweepOPFS();
 updateWsStatus(false);
 startWebsocket();
 

@@ -29,6 +29,7 @@ let dcBeat = null;
 const DC_BEAT_MS = 10_000;
 const DC_BEAT_MSG = JSON.stringify({ type: 'dc-ping' });
 let save_dir = null;
+const completedOPFSFiles = new Set();
 
 function formatSpeed(bytes, startedAt) {
     const elapsedSeconds = (performance.now() - startedAt) / 1000;
@@ -88,9 +89,30 @@ async function uniqueHandle(dir, name) {
     }
 }
 
+async function uniqueHandleOPFS(name) {
+    const opfsRoot = await navigator.storage.getDirectory();
+    const dot = name.lastIndexOf('.');
+    const base = dot > 0 ? name.slice(0, dot) : name;
+    const ext = dot > 0 ? name.slice(dot) : '';
+    let candidate = name;
+    for (let n = 1; ; n++) {
+        try {
+            await opfsRoot.getFileHandle(candidate);
+            candidate = `${base} (${n})${ext}`;
+        } catch {
+            return opfsRoot.getFileHandle(candidate, { create: true });
+        }
+    }
+}
+
 async function openWritable(fileName) {
     const handle = await uniqueHandle(save_dir, fileName);
     return handle.createWritable();
+}
+
+async function openOPFSWritable(fileName) {
+    const fileHandle = await uniqueHandleOPFS(fileName);
+    return [fileHandle, await fileHandle.createWritable()];
 }
 
 export function attachDcHandler(channel) {
@@ -98,6 +120,7 @@ export function attachDcHandler(channel) {
     let receivedfileMetadata = null;
     let receivedBytes = 0;
     let fileWritable = null;
+    let fileHandle = null;
     let writeQueue = Promise.resolve();
     let receiveReady = Promise.resolve();
     let isProcessingFile = false;
@@ -105,25 +128,65 @@ export function attachDcHandler(channel) {
 
     async function prepareReceiveTarget(metadata) {
         fileWritable = null;
+        fileHandle = null;
         writeQueue = Promise.resolve();
 
-        if (save_dir) {
-            fileWritable = await openWritable(metadata.fileName);
-            logMessage(`Streaming to disk: ${metadata.fileName}`, 'info');
-            pendingBuffer = null;
+        const hasDirPicker = 'showDirectoryPicker' in window;
+
+        let opfsQuota = 0;
+        if (navigator.storage?.estimate) {
+            const { quota = 0, usage = 0 } = await navigator.storage.estimate();
+            opfsQuota = quota - usage;
+        }
+
+        // this is to clean previously sent file, in case user sends another one without reloading page.
+        if (opfsQuota < metadata.fileSize && completedOPFSFiles.size > 0) {
+            const root = await navigator.storage.getDirectory();
+            for (const name of completedOPFSFiles) {
+                await root.removeEntry(name).catch(() => {});
+            }
+            completedOPFSFiles.clear();
+
+            const { quota = 0, usage = 0 } = await navigator.storage.estimate();
+            opfsQuota = quota - usage;
+        }
+
+        const preferOPFS =
+            (metadata.filesCount === 1 || !hasDirPicker) &&
+            opfsQuota >= metadata.fileSize;
+
+        if (preferOPFS) {
+            try {
+                logMessage(`Streaming to OPFS: ${metadata.fileName}`, 'info');
+                [fileHandle, fileWritable] = await openOPFSWritable(
+                    metadata.fileName,
+                );
+                return;
+            } catch (err) {
+                console.warn('OPFS unavailable, falling back:', err);
+                fileHandle = null;
+                fileWritable = null;
+            }
+        }
+
+        if (!hasDirPicker) {
+            logMessage('Using memory fallback for received file.', 'warning');
+            pendingBuffer = new Uint8Array(metadata.fileSize);
             return;
         }
 
-        if (
-            !('showDirectoryPicker' in window) ||
-            metadata.fileSize < 1000_000_00
-        ) {
-            logMessage(
-                `Using memory fallback. File size: ${Math.round(metadata.fileSize / 1000_000)} MB.`,
-                'warning',
-            );
-            pendingBuffer = new Uint8Array(metadata.fileSize);
-            return;
+        if (save_dir) {
+            try {
+                fileWritable = await openWritable(metadata.fileName);
+                logMessage(`Streaming to disk: ${metadata.fileName}`, 'info');
+                return;
+            } catch (err) {
+                console.warn(
+                    'Saved directory handle expired, re-prompting:',
+                    err,
+                );
+                save_dir = null;
+            }
         }
 
         await new Promise((resolve) => {
@@ -152,6 +215,7 @@ export function attachDcHandler(channel) {
                     );
                     console.error(err);
                     pendingBuffer = new Uint8Array(metadata.fileSize);
+                    save_dir = null;
                 }
 
                 dom.notify.classList.add('hidden');
@@ -200,6 +264,7 @@ export function attachDcHandler(channel) {
                         fileName: msg.fileName,
                         fileType: msg.fileType,
                         fileSize: msg.fileSize,
+                        filesCount: msg.filesCount,
                     };
                     receiveStartedAt = 0;
                     receiveReady = prepareReceiveTarget(receivedfileMetadata);
@@ -208,6 +273,7 @@ export function attachDcHandler(channel) {
                 }
             } catch (err) {
                 logMessage('Peer: ' + event.data);
+                console.error(err);
             }
             return;
         }
@@ -241,7 +307,8 @@ export function attachDcHandler(channel) {
             }
             if (receivedBytes >= receivedfileMetadata.fileSize) {
                 if (dom.fileProg) {
-                    dom.fileProg.textContent = 'All done, check logs...';
+                    dom.fileProg.textContent =
+                        'processing wait & check logs...';
                 }
                 if (!isProcessingFile) {
                     isProcessingFile = true;
@@ -267,7 +334,7 @@ export function attachDcHandler(channel) {
     };
 
     async function processReceivedFile() {
-        if (fileWritable) {
+        if (save_dir && !fileHandle) {
             await writeQueue;
             await fileWritable.close();
             logMessage(`File saved: ${receivedfileMetadata.fileName}`, 'info');
@@ -276,14 +343,26 @@ export function attachDcHandler(channel) {
             receivedBytes = 0;
             receiveStartedAt = 0;
             isProcessingFile = false;
+            if (dom.fileProg) {
+                dom.fileProg.textContent = 'processing wait & check logs...';
+            }
             channel.send(JSON.stringify({ type: 'file-ack' }));
             releaseLock();
             return;
         }
 
-        const blob = new Blob([pendingBuffer], {
-            type: receivedfileMetadata.fileType,
-        });
+        let blob = null;
+
+        if (fileHandle) {
+            await writeQueue;
+            await fileWritable.close();
+            fileWritable = null;
+            blob = await fileHandle.getFile();
+        } else {
+            blob = new Blob([pendingBuffer], {
+                type: receivedfileMetadata.fileType,
+            });
+        }
         pendingBuffer = null;
         if (dom.fileProg) {
             dom.fileProg.textContent = 'File received!';
@@ -307,12 +386,20 @@ export function attachDcHandler(channel) {
         }
         a.click();
         a.remove();
-        window.URL.revokeObjectURL(url);
+        setTimeout(() => URL.revokeObjectURL(url), 5_000);
+
+        if (fileHandle) {
+            completedOPFSFiles.add(fileHandle.name);
+            fileHandle = null;
+        }
 
         receivedfileMetadata = null;
         receivedBytes = 0;
         receiveStartedAt = 0;
         isProcessingFile = false;
+        if (dom.fileProg) {
+            dom.fileProg.textContent = 'processing wait & check logs...';
+        }
         channel.send(JSON.stringify({ type: 'file-ack' }));
         releaseLock();
     }
@@ -351,7 +438,8 @@ const waitForDrain = (dc) =>
     });
 
 export async function sendFiles(dc, fileMetadata) {
-    const files = fileMetadata;
+    const filesCount = fileMetadata?.filesCount ?? 0;
+    const files = Array.from({ ...fileMetadata, length: filesCount });
     if (!files) {
         logMessage('Please select a file!');
         return;
@@ -379,6 +467,7 @@ export async function sendFiles(dc, fileMetadata) {
                 fileName: file.name,
                 fileType: file.type,
                 fileSize: file.size,
+                filesCount: filesCount,
             };
             const metadata = {
                 type: 'fileMeta',
@@ -417,6 +506,8 @@ export async function sendFiles(dc, fileMetadata) {
 
             if (offset === file.size) logMessage(`Sent file: ${file.name}`);
         }
+    } catch (err) {
+        console.error('erroring sending the file:', err);
     } finally {
         releaseLock();
         fileMetadata = null;
