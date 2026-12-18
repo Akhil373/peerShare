@@ -302,7 +302,7 @@ export function attachDcHandler(channel) {
                 );
                 const speed = formatSpeed(receivedBytes, receiveStartedAt);
                 dom.fileProgDiv.classList.remove('hidden');
-                dom.fileProg.textContent = `File ${receivedfileMetadata.fileIndex + 1} - ${percent.toFixed(1)}% (${speed})`;
+                dom.fileProg.textContent = `${receivedfileMetadata.fileName.slice(0, 50)} - ${percent.toFixed(1)}% (${speed})`;
                 dom.progFill.style.width = `${percent}%`;
             }
             if (receivedBytes >= receivedfileMetadata.fileSize) {
