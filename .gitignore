@@ -4,3 +4,4 @@ test*
 style1.css
 tailwind.config.*
 dist/
+Session.vim
