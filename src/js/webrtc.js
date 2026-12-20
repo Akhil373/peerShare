@@ -440,7 +440,7 @@ const waitForDrain = (dc) =>
 export async function sendFiles(dc, fileMetadata) {
     const filesCount = fileMetadata?.filesCount ?? 0;
     const files = Array.from({ ...fileMetadata, length: filesCount });
-    if (!files) {
+    if (files.length == 0) {
         logMessage('Please select a file!');
         return;
     }

@@ -290,8 +290,11 @@ async function checkSharedFile() {
         req.onsuccess = () => res(req.result);
     });
 
-    if (entry?.files?.length > 0) {
-        fileMetadata = entry.files;
+    if (entry?.files?.length > 2) {
+        fileMetadata = {
+            ...entry.files,
+            filesCount: entry.files.length,
+        };
         console.log(fileMetadata);
         const fileNames = entry.files.map((f) => f.name).join(', ');
 
